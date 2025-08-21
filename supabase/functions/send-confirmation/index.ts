@@ -6,8 +6,9 @@ const resend = new Resend(Deno.env.get("RESEND_PUBLIC_KEY") || "invalid_key");
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Max-Age": "86400",
 };
 
 interface ConfirmationEmailRequest {
@@ -18,10 +19,17 @@ interface ConfirmationEmailRequest {
 
 const generatePersonalizedContent = async (name: string, industry: string) => {
   try {
+    // Check if OpenAI API key is available
+    const openaiKey = Deno.env.get('OPENAI_API_KEY');
+    if (!openaiKey || openaiKey === 'invalid_key') {
+      console.log('OpenAI API key not configured, using fallback content');
+      return `Hi ${name}! 🚀 Welcome to our innovation community! We're thrilled to have someone from the ${industry} industry join us. Get ready to discover cutting-edge insights, connect with fellow innovators, and unlock new opportunities that will transform how you work. This is just the beginning of your innovation journey!`;
+    }
+
     const response = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${Deno.env.get('OPENAI_API_KEY')}`,
+        'Authorization': `Bearer ${openaiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -41,8 +49,20 @@ const generatePersonalizedContent = async (name: string, industry: string) => {
       }),
     });
 
+    if (!response.ok) {
+      console.error('OpenAI API error:', response.status, response.statusText);
+      throw new Error(`OpenAI API error: ${response.status}`);
+    }
+
     const data = await response.json();
-    return data?.choices[1]?.message?.content;
+    const content = data?.choices?.[0]?.message?.content;
+    
+    if (!content) {
+      console.error('OpenAI response missing content:', data);
+      throw new Error('OpenAI response missing content');
+    }
+    
+    return content;
   } catch (error) {
     console.error('Error generating personalized content:', error);
     // Fallback content
@@ -53,11 +73,33 @@ const generatePersonalizedContent = async (name: string, industry: string) => {
 const handler = async (req: Request): Promise<Response> => {
   // Handle CORS preflight requests
   if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
+    return new Response(null, { 
+      status: 200,
+      headers: corsHeaders 
+    });
   }
+
+  // Add CORS headers to all responses
+  const addCorsHeaders = (response: Response) => {
+    Object.entries(corsHeaders).forEach(([key, value]) => {
+      response.headers.set(key, value);
+    });
+    return response;
+  };
 
   try {
     const { name, email, industry }: ConfirmationEmailRequest = await req.json();
+
+    // Validate required fields
+    if (!name || !email || !industry) {
+      return addCorsHeaders(new Response(
+        JSON.stringify({ error: "Missing required fields: name, email, industry" }),
+        {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        }
+      ));
+    }
 
     console.log(`Generating personalized email for ${name} from ${industry} industry`);
 
@@ -66,9 +108,26 @@ const handler = async (req: Request): Promise<Response> => {
 
     console.log(`Generated content: ${personalizedContent}`);
 
+    // Check if Resend API key is available
+    const resendKey = Deno.env.get("RESEND_PUBLIC_KEY");
+    if (!resendKey || resendKey === "invalid_key") {
+      console.log('Resend API key not configured, skipping email send');
+      return addCorsHeaders(new Response(
+        JSON.stringify({ 
+          success: true, 
+          message: "Lead saved, email service not configured",
+          emailId: null 
+        }), 
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }
+      ));
+    }
+    console.log("Sending email to:", email);
     const emailResponse = await resend.emails.send({
-      from: "Innovation Community <testing-email@lovable.dev>",
-      to: [email],
+      from: "Innovation Community <hello@resend.dev>",
+      to: [email], // Send to your verified email for testing
       subject: `Welcome to the Innovation Revolution, ${name}! 🚀`,
       html: `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
@@ -78,7 +137,7 @@ const handler = async (req: Request): Promise<Response> => {
           
           <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 30px; border-radius: 10px; color: white; margin-bottom: 30px;">
             <div style="font-size: 18px; line-height: 1.6;">
-              ${personalizedContent.replace(/\n/g, '<br>')}
+              ${personalizedContent ? personalizedContent.replace(/\n/g, '<br>') : `Hi ${name}! 🚀 Welcome to our innovation community! We're thrilled to have someone from the ${industry} industry join us.`}
             </div>
           </div>
           
@@ -98,28 +157,42 @@ const handler = async (req: Request): Promise<Response> => {
               <strong>The Innovation Community Team</strong>
             </p>
           </div>
+          
+          <!-- Lead Information for Testing -->
+          <div style="background: #e8f4fd; padding: 15px; border-radius: 8px; margin-top: 20px; border-left: 4px solid #2196f3;">
+            <h4 style="color: #1976d2; margin-top: 0;">📋 Lead Information (Testing)</h4>
+            <p style="color: #333; margin: 5px 0;"><strong>Name:</strong> ${name}</p>
+            <p style="color: #333; margin: 5px 0;"><strong>Email:</strong> ${email}</p>
+            <p style="color: #333; margin: 5px 0;"><strong>Industry:</strong> ${industry}</p>
+            <p style="color: #666; font-size: 12px; margin: 10px 0 0 0;">This email was sent to you for testing purposes. In production, it would be sent to ${email}.</p>
+          </div>
         </div>
       `,
     });
 
+    if (!emailResponse.data?.id) {
+      console.error('Resend API error:', emailResponse);
+      throw new Error('Failed to send email via Resend');
+    }
+
     console.log("Personalized email sent successfully:", emailResponse);
 
-    return new Response(JSON.stringify({ success: true, emailId: emailResponse.data?.id }), {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json",
-        ...corsHeaders,
-      },
-    });
+    return addCorsHeaders(new Response(
+      JSON.stringify({ success: true, emailId: emailResponse.data?.id }), 
+      {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }
+    ));
   } catch (error: any) {
     console.error("Error in send-confirmation function:", error);
-    return new Response(
-      JSON.stringify({ error: error.message }),
+    return addCorsHeaders(new Response(
+      JSON.stringify({ error: error.message || "Internal server error" }),
       {
         status: 500,
-        headers: { "Content-Type": "application/json", ...corsHeaders },
+        headers: { "Content-Type": "application/json" },
       }
-    );
+    ));
   }
 };
 
